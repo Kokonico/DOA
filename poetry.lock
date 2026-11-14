@@ -979,14 +979,14 @@ files = [
 
 [[package]]
 name = "objlog"
-version = "3.1.0"
+version = "3.1.1"
 description = "Logging, Objectified."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "objlog-3.1.0-py3-none-any.whl", hash = "sha256:aba1fb5de9ca9a7c8510133629cb9b5177d58650b74d52d042bd8afb20a3ec22"},
-    {file = "objlog-3.1.0.tar.gz", hash = "sha256:d14ad71cbae8df98d3c37b8d4941b7fb04a8f8a86b9cbd1b3142d4648be64275"},
+    {file = "objlog-3.1.1-py3-none-any.whl", hash = "sha256:d245094c2d2aa2750f8de5635806bc4ecfac8c21a524594ccfff0fc235f3f5f5"},
+    {file = "objlog-3.1.1.tar.gz", hash = "sha256:752a9e42198367f3de27e2a2f37e3192b8d8a7054a2077b0b42457bd29fe603f"},
 ]
 
 [[package]]
@@ -1586,5 +1586,5 @@ propcache = ">=0.2.1"
 
 [metadata]
 lock-version = "2.1"
-python-versions = "^3.13"
-content-hash = "8c6aa7fec372a8689c16613169b734e6c0600be4160d71e982dcb9ff22059f6b"
+python-versions = ">=3.13,<4.0"
+content-hash = "57c6899cde299a0e2619c7124319c96634fd5f463b50b2af20c33188bee7f471"
