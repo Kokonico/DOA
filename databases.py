@@ -1,117 +1,86 @@
-"""SQL database management for Daughter of Anton"""
+"""SQLite persistence for Daughter of Anton.
+
+`users_db` (users.db) is the identity/profile store; `conversations_db` (DOA.db) holds one
+conversation per Discord channel. Both are only ever used from the bot's event-loop thread.
+"""
 
 import sqlite3
-from sqlite3 import Connection, Cursor
 
-import constants
+import config
 from classes import (
-    Message,
+    ATTACHMENT_TYPES,
+    MODERATION_CATEGORIES,
     AntonMessage,
     Conversation,
-    Person,
-    ImageAttachment,
-    TextAttachment,
-    AudioAttachment,
-    VideoAttachment,
+    Message,
     ModerationResult,
-    UserProfile,
+    Person,
+    UserHistoryBundle,
     UserMessageHistoryEntry,
     UserModerationHistoryEntry,
-    UserHistoryBundle,
+    UserProfile,
 )
-from objlog.LogMessages import Info, Error
+from constants import BOT_NAME, MAIN_LOG, Info, Error
 
-DB_FILE = constants.DATABASE_FILE
+MODERATION_COLUMNS = ["flagged", "moderated", *(column for _, _, column in MODERATION_CATEGORIES), "banned_word"]
+
+
+def _moderation_from_row(row: tuple) -> ModerationResult:
+    """Build a ModerationResult from a row selected in MODERATION_COLUMNS order."""
+    flagged, moderated, *category_values, banned_word = row
+    return ModerationResult(
+        flagged=bool(flagged),
+        moderated=bool(moderated),
+        categories={name for (name, _, _), value in zip(MODERATION_CATEGORIES, category_values) if value},
+        banned_word=banned_word,
+    )
 
 
 class DatabaseManager:
-    db_path: str = DB_FILE
-    connection: Connection | None = None
-    cursor: Cursor | None = None
-    connected: bool = False
+    """Opens a SQLite file and creates its tables."""
 
-    def __init__(self, db_path: str | None = None) -> None:
-        if db_path:
-            self.db_path = db_path
-        self.connect()
-        self.initialize_tables()
+    schema: str = ""
 
-    def connect(self) -> None:
-        """Establish a connection to the SQLite database."""
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
         try:
-            self.connection = sqlite3.connect(self.db_path)
+            self.connection = sqlite3.connect(db_path)
             self.connection.execute("PRAGMA foreign_keys = ON")
-            self.cursor = self.connection.cursor()
-            constants.MAIN_LOG.log(Info(f"Connected to database at {self.db_path}"))
-            self.connected = True
+            self.connection.executescript(self.schema)
         except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Database connection error: {e}"))
-            raise e
+            MAIN_LOG.log(Error(f"Could not open database {db_path}: {e}"))
+            raise
+        MAIN_LOG.log(Info(f"Connected to database at {db_path}"))
 
-    def initialize_tables(self) -> None:
-        """Create necessary tables in the database. To be implemented by subclasses."""
-        raise NotImplementedError("Subclasses must implement initialize_tables method.")
+    def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        return self.connection.execute(sql, params)
 
     def close(self) -> None:
-        """Close the database connection."""
-        if self.connection:
-            self.connection.close()
-            constants.MAIN_LOG.log(Info(f"Database connection closed: {self.db_path}"))
-            self.connected = False
+        self.connection.close()
+        MAIN_LOG.log(Info(f"Database connection closed: {self.db_path}"))
 
 
 class UsersDatabaseManager(DatabaseManager):
     """Single source of truth for Discord user identity cache + profile metadata."""
 
-    db_path = constants.USERS_DATABASE_FILE
+    schema = """
+        CREATE TABLE IF NOT EXISTS users
+        (
+            id                INTEGER PRIMARY KEY,
+            name              TEXT NOT NULL,
+            nick              TEXT,
+            notes             TEXT,
+            last_message_uuid TEXT,
+            last_seen_at      INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name ON users (name);
+    """
 
-    def initialize_tables(self) -> None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot initialize users tables.")
-            )
-            return
-        try:
-            self.cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users
-                (
-                    id                INTEGER PRIMARY KEY,
-                    name              TEXT NOT NULL,
-                    nick              TEXT,
-                    notes             TEXT,
-                    last_message_uuid TEXT,
-                    last_seen_at      INTEGER
-                )
-                """
-            )
-            self.cursor.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name
-                    ON users (name)
-                """
-            )
-            self.connection.commit()
-            constants.MAIN_LOG.log(Info("Users tables initialized successfully."))
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error initializing users tables: {e}"))
-            raise e
-
-    def upsert_user(
-            self,
-            user_id: int,
-            user_name: str,
-            nick: str | None = None,
-            notes: str | None = None,
-            last_message_uuid: str | None = None,
-            last_seen_at: int | None = None,
-    ) -> None:
-        """Insert/update one user profile row in users.db."""
-        if not self.connected:
-            constants.MAIN_LOG.log(Error("Database not connected. Cannot upsert user."))
-            return
-        try:
-            self.cursor.execute(
+    def upsert_user(self, user_id: int, user_name: str, nick: str | None = None, notes: str | None = None,
+                    last_message_uuid: str | None = None, last_seen_at: int | None = None) -> None:
+        """Insert/update one user row. Passing None for notes/last_* keeps the stored value."""
+        with self.connection:
+            self.execute(
                 """
                 INSERT INTO users (id, name, nick, notes, last_message_uuid, last_seen_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -123,762 +92,234 @@ class UsersDatabaseManager(DatabaseManager):
                 """,
                 (user_id, user_name, nick, notes, last_message_uuid, last_seen_at),
             )
-            self.connection.commit()
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error upserting user: {e}"))
-            raise e
 
     def get_user_by_id(self, user_id: int) -> str | None:
-        """Get a Discord user's name by their ID from users.db."""
-        if not self.connected:
-            constants.MAIN_LOG.log(Error("Database not connected. Cannot get user."))
-            return None
-        try:
-            self.cursor.execute("SELECT name FROM users WHERE id = ?", (user_id,))
-            row = self.cursor.fetchone()
-            return row[0] if row else None
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error getting user by ID: {e}"))
-            raise e
+        """Get a Discord user's name by their ID."""
+        row = self.execute("SELECT name FROM users WHERE id = ?", (user_id,)).fetchone()
+        return row[0] if row else None
 
     def get_user_by_name(self, user_name: str) -> int | None:
-        """Get a Discord user's ID by username from users.db."""
-        if not self.connected:
-            constants.MAIN_LOG.log(Error("Database not connected. Cannot get user."))
-            return None
-        try:
-            self.cursor.execute("SELECT id FROM users WHERE name = ?", (user_name,))
-            row = self.cursor.fetchone()
-            return row[0] if row else None
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error getting user by name: {e}"))
-            raise e
-
-    def cache_user(self, user_id: int, user_name: str) -> None:
-        """Compatibility helper for the old DiscordDataCacher API."""
-        self.upsert_user(user_id=user_id, user_name=user_name)
-
-    def set_user_profile_notes(self, user_id: int, notes: str) -> None:
-        """Update profile notes for one user."""
-        if not self.connected:
-            constants.MAIN_LOG.log(Error("Database not connected. Cannot update notes."))
-            return
-        try:
-            self.cursor.execute(
-                """
-                UPDATE users
-                SET notes = ?
-                WHERE id = ?
-                """,
-                (notes, user_id),
-            )
-            self.connection.commit()
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error updating user notes: {e}"))
-            raise e
+        """Get a Discord user's ID by username."""
+        row = self.execute("SELECT id FROM users WHERE name = ?", (user_name,)).fetchone()
+        return row[0] if row else None
 
     def get_user_profile(self, user_id: int) -> UserProfile | None:
-        """Load a structured user profile."""
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot retrieve user profile.")
-            )
-            return None
-        try:
-            self.cursor.execute(
-                """
-                SELECT id, name, nick, notes, last_message_uuid, last_seen_at
-                FROM users
-                WHERE id = ?
-                """,
-                (user_id,),
-            )
-            row = self.cursor.fetchone()
-            if not row:
-                return None
-            return UserProfile(
-                user_id=row[0],
-                name=row[1],
-                nick=row[2],
-                notes=row[3],
-                last_message_uuid=row[4],
-                last_seen_at=row[5],
-            )
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error retrieving user profile: {e}"))
-            raise e
+        row = self.execute(
+            "SELECT id, name, nick, notes, last_message_uuid, last_seen_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        return UserProfile(*row) if row else None
 
 
 class ConversationDatabaseManager(DatabaseManager):
-    """Conversation history persistence for DOA.db with user linkage to users.db."""
+    """Conversation history persistence. The Discord channel ID is the conversation ID."""
 
-    def __init__(
-            self,
-            db_path: str | None = None,
-            users_manager: UsersDatabaseManager | None = None,
-    ) -> None:
-        self.users_manager = users_manager or UsersDatabaseManager(
-            constants.USERS_DATABASE_FILE
-        )
-        super().__init__(db_path)
-
-    def initialize_tables(self) -> None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot initialize tables.")
-            )
-            return
-        try:
-            self.cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS conversations
-                (
-                    id INTEGER PRIMARY KEY
-                )
-                """
-            )
-            self.cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS messages
-                (
-                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    conversation_id INTEGER NOT NULL,
-                    author_id       INTEGER,
-                    author          TEXT    NOT NULL,
-                    nick            TEXT,
-                    reply_to        INTEGER,
-                    content         TEXT    NOT NULL,
-                    timestamp       INTEGER NOT NULL,
-                    uuid            TEXT    NOT NULL,
-                    UNIQUE (uuid) ON CONFLICT REPLACE,
-                    FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE,
-                    FOREIGN KEY (reply_to) REFERENCES messages (id) ON DELETE SET NULL
-                )
-                """
-            )
-            self.cursor.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_messages_conversation_timestamp
-                    ON messages (conversation_id, timestamp)
-                """
-            )
-            self.cursor.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_messages_author_id
-                    ON messages (author_id)
-                """
-            )
-            self.cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS attachments
-                (
-                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                    message_id INTEGER NOT NULL,
-                    type       TEXT    NOT NULL,
-                    filename   TEXT    NOT NULL,
-                    url        TEXT,
-                    data       BLOB,
-                    FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE
-                )
-                """
-            )
-            self.cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS moderations
-                (
-                    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
-                    message_id             INTEGER NOT NULL,
-                    flagged                BOOLEAN NOT NULL,
-                    moderated              BOOLEAN NOT NULL,
-                    harassment             BOOLEAN NOT NULL,
-                    harassment_threatening BOOLEAN NOT NULL,
-                    sexual                 BOOLEAN NOT NULL,
-                    hate                   BOOLEAN NOT NULL,
-                    hate_threatening       BOOLEAN NOT NULL,
-                    illicit                BOOLEAN NOT NULL,
-                    illicit_violent        BOOLEAN NOT NULL,
-                    self_harm_intent       BOOLEAN NOT NULL,
-                    self_harm_instruction  BOOLEAN NOT NULL,
-                    self_harm              BOOLEAN NOT NULL,
-                    sexual_minors          BOOLEAN NOT NULL,
-                    violence               BOOLEAN NOT NULL,
-                    violence_graphic       BOOLEAN NOT NULL,
-                    banned_word            TEXT,
-                    FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE
-                )
-                """
-            )
-            self.connection.commit()
-            constants.MAIN_LOG.log(Info("Conversation tables initialized successfully."))
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error initializing database tables: {e}"))
-            raise e
-
-    @staticmethod
-    def _moderation_from_row(row: tuple) -> ModerationResult:
+    schema = """
+        CREATE TABLE IF NOT EXISTS conversations
         (
-            flagged,
-            moderated,
-            harassment,
-            harassment_threatening,
-            sexual,
-            hate,
-            hate_threatening,
-            illicit,
-            illicit_violent,
-            self_harm_intent,
-            self_harm_instruction,
-            self_harm,
-            sexual_minors,
-            violence,
-            violence_graphic,
-            banned_word,
-        ) = row
-        categories = ModerationResult.Categories(
-            harassment=bool(harassment),
-            harassment_threats=bool(harassment_threatening),
-            sexual_content=bool(sexual),
-            hate=bool(hate),
-            hate_threat=bool(hate_threatening),
-            illicit=bool(illicit),
-            illicit_violent=bool(illicit_violent),
-            self_harm_intent=bool(self_harm_intent),
-            self_harm_instruction=bool(self_harm_instruction),
-            self_harm=bool(self_harm),
-            sexual_minors=bool(sexual_minors),
-            violence=bool(violence),
-            violence_graphic=bool(violence_graphic),
-            banned_word=banned_word,
-        )
-        return ModerationResult(
-            flagged=bool(flagged), moderated=bool(moderated), categories=categories
-        )
+            id INTEGER PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS messages
+        (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            author_id       INTEGER,
+            author          TEXT    NOT NULL,
+            nick            TEXT,
+            reply_to        INTEGER,
+            content         TEXT    NOT NULL,
+            timestamp       INTEGER NOT NULL,
+            uuid            TEXT    NOT NULL,
+            UNIQUE (uuid) ON CONFLICT REPLACE,
+            FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE,
+            FOREIGN KEY (reply_to) REFERENCES messages (id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_conversation_timestamp ON messages (conversation_id, timestamp);
+        CREATE INDEX IF NOT EXISTS idx_messages_author_id ON messages (author_id);
+        CREATE TABLE IF NOT EXISTS attachments
+        (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id INTEGER NOT NULL,
+            type       TEXT    NOT NULL,
+            filename   TEXT    NOT NULL,
+            url        TEXT,
+            data       BLOB,
+            FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS moderations
+        (
+            id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id             INTEGER NOT NULL,
+            flagged                BOOLEAN NOT NULL,
+            moderated              BOOLEAN NOT NULL,
+            harassment             BOOLEAN NOT NULL,
+            harassment_threatening BOOLEAN NOT NULL,
+            sexual                 BOOLEAN NOT NULL,
+            hate                   BOOLEAN NOT NULL,
+            hate_threatening       BOOLEAN NOT NULL,
+            illicit                BOOLEAN NOT NULL,
+            illicit_violent        BOOLEAN NOT NULL,
+            self_harm_intent       BOOLEAN NOT NULL,
+            self_harm_instruction  BOOLEAN NOT NULL,
+            self_harm              BOOLEAN NOT NULL,
+            sexual_minors          BOOLEAN NOT NULL,
+            violence               BOOLEAN NOT NULL,
+            violence_graphic       BOOLEAN NOT NULL,
+            banned_word            TEXT,
+            FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE
+        );
+    """
 
-    def resolve_moderations(self, message_id: int) -> ModerationResult | None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot retrieve moderation.")
-            )
+    def __init__(self, db_path: str, users_manager: UsersDatabaseManager) -> None:
+        super().__init__(db_path)
+        self.users_manager = users_manager
+
+    # --- loading ---
+
+    def _load_message(self, message_id: int | None, _seen: frozenset = frozenset()) -> Message | None:
+        """Load one message, plus the chain of messages it replies to."""
+        if message_id is None or message_id in _seen:
             return None
-        try:
-            self.cursor.execute(
-                """
-                SELECT flagged,
-                       moderated,
-                       harassment,
-                       harassment_threatening,
-                       sexual,
-                       hate,
-                       hate_threatening,
-                       illicit,
-                       illicit_violent,
-                       self_harm_intent,
-                       self_harm_instruction,
-                       self_harm,
-                       sexual_minors,
-                       violence,
-                       violence_graphic,
-                       banned_word
-                FROM moderations
-                WHERE message_id = ?
-                """,
-                (message_id,),
-            )
-            row = self.cursor.fetchone()
-            return self._moderation_from_row(row) if row else None
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error retrieving moderation: {e}"))
-            raise e
+        row = self.execute(
+            "SELECT author_id, author, nick, content, timestamp, uuid, reply_to FROM messages WHERE id = ?",
+            (message_id,),
+        ).fetchone()
+        if not row:
+            return None
+        author_id, author, nick, content, timestamp, uuid_value, reply_to = row
 
-    def resolve_attachments(self, message_id: int) -> list:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot retrieve attachments.")
-            )
-            return []
-        try:
-            self.cursor.execute(
-                """
-                SELECT type, filename, url, data
-                FROM attachments
-                WHERE message_id = ?
-                """,
-                (message_id,),
-            )
-            rows = self.cursor.fetchall()
-            attachments = []
-            for attachment_type, filename, url, data in rows:
-                file_format = filename.split(".")[-1].lower() if "." in filename else ""
-                match attachment_type:
-                    case ImageAttachment.__name__:
-                        attachment = ImageAttachment(filename=filename, url=url, data=data)
-                    case TextAttachment.__name__:
-                        attachment = TextAttachment(filename=filename, data=data)
-                    case AudioAttachment.__name__:
-                        attachment = AudioAttachment(
-                            filename=filename,
-                            data=data,
-                            file_format=file_format,
-                        )
-                    case VideoAttachment.__name__:
-                        attachment = VideoAttachment(
-                            filename=filename,
-                            data=data,
-                            file_format=file_format,
-                        )
-                    case _:
-                        constants.MAIN_LOG.log(
-                            Error(f"Unknown attachment type: {attachment_type}")
-                        )
-                        continue
-                attachments.append(attachment)
-            return attachments
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error retrieving attachments: {e}"))
-            raise e
-
-    def _create_message_from_row(self, row: tuple, message_id: int) -> Message:
-        author_id, author, nick, content, timestamp, uuid_value = row
-        if author == "Daughter of Anton":
+        if author == BOT_NAME:
             message = AntonMessage(content=content)
         else:
-            message = Message(
-                content,
-                author=Person(name=author, nick=nick, user_id=str(author_id) if author_id else None),
-                context=False,
-            )
+            message = Message(content, author=Person(author, nick, str(author_id) if author_id else None))
         message.uuid = uuid_value
         message.timestamp = timestamp
-        message.attachments = self.resolve_attachments(message_id)
-        message.moderation = self.resolve_moderations(message_id)
+        message.reference = self._load_message(reply_to, _seen | {message_id})
+
+        for type_name, filename, url, data in self.execute(
+                "SELECT type, filename, url, data FROM attachments WHERE message_id = ?", (message_id,)):
+            if type_name in ATTACHMENT_TYPES:
+                message.attachments.append(ATTACHMENT_TYPES[type_name](filename=filename, data=data, url=url))
+            else:
+                MAIN_LOG.log(Error(f"Unknown attachment type: {type_name}"))
+
+        moderation_row = self.execute(
+            f"SELECT {', '.join(MODERATION_COLUMNS)} FROM moderations WHERE message_id = ?", (message_id,)
+        ).fetchone()
+        if moderation_row:
+            message.moderation = _moderation_from_row(moderation_row)
         return message
 
-    def resolve_replies(self, initial_id: int | None) -> Message | None:
-        if initial_id is None:
-            return None
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot retrieve message.")
-            )
-            return None
-        try:
-            self.cursor.execute(
-                """
-                SELECT author_id, author, nick, content, timestamp, reply_to, uuid
-                FROM messages
-                WHERE id = ?
-                """,
-                (initial_id,),
-            )
-            row = self.cursor.fetchone()
-            if not row:
-                return None
+    def load_conversation(self, channel_id: int) -> Conversation:
+        rows = self.execute(
+            "SELECT id FROM messages WHERE conversation_id = ? ORDER BY timestamp", (channel_id,)
+        ).fetchall()
+        conversation = Conversation()
+        for (message_id,) in rows:
+            conversation.add_message(self._load_message(message_id))
+        MAIN_LOG.log(Info(f"Conversation loaded for channel {channel_id} ({len(rows)} messages)"))
+        return conversation
 
-            result = self._create_message_from_row(
-                (row[0], row[1], row[2], row[3], row[4], row[6]), initial_id
-            )
-            next_to_retrieve = row[5]
-            current = result
-            while next_to_retrieve:
-                self.cursor.execute(
-                    """
-                    SELECT author_id, author, nick, content, timestamp, reply_to, uuid
-                    FROM messages
-                    WHERE id = ?
-                    """,
-                    (next_to_retrieve,),
-                )
-                reply_row = self.cursor.fetchone()
-                if not reply_row:
-                    break
-                reply_message = self._create_message_from_row(
-                    (
-                        reply_row[0],
-                        reply_row[1],
-                        reply_row[2],
-                        reply_row[3],
-                        reply_row[4],
-                        reply_row[6],
-                    ),
-                    next_to_retrieve,
-                )
-                current.reference = reply_message
-                current = reply_message
-                next_to_retrieve = reply_row[5]
-            return result
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error retrieving message by ID: {e}"))
-            raise e
-
-    def get_id_from_uuid(self, uuid: str) -> int | None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot retrieve message ID.")
-            )
-            return None
-        try:
-            self.cursor.execute(
-                """
-                SELECT id
-                FROM messages
-                WHERE uuid = ?
-                """,
-                (uuid,),
-            )
-            row = self.cursor.fetchone()
-            return row[0] if row else None
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error retrieving message ID by UUID: {e}"))
-            raise e
-
-    def get_message_from_uuid(self, uuid: str) -> Message | None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot retrieve message.")
-            )
-            return None
-        try:
-            return self.resolve_replies(self.get_id_from_uuid(uuid))
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error retrieving message by UUID: {e}"))
-            raise e
-
-    @staticmethod
-    def _extract_author_id(message: Message) -> int | None:
-        if message.author.name == "Daughter of Anton":
-            return None
-        if not message.author.id:
-            return None
-        if isinstance(message.author.id, int):
-            return message.author.id
-        if str(message.author.id).isdigit():
-            return int(message.author.id)
-        return None
-
-    def _save_message_moderation(self, message_id: int, moderation: ModerationResult) -> None:
-        cat = moderation.categories
-        self.cursor.execute(
-            """
-            INSERT INTO moderations (message_id, flagged, moderated, harassment, harassment_threatening,
-                                     sexual, hate, hate_threatening, illicit, illicit_violent,
-                                     self_harm_intent, self_harm_instruction, self_harm,
-                                     sexual_minors, violence, violence_graphic, banned_word)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                message_id,
-                int(moderation.flagged),
-                int(moderation.moderated),
-                int(cat.harassment),
-                int(cat.harassment_threats),
-                int(cat.sexual_content),
-                int(cat.hate),
-                int(cat.hate_threat),
-                int(cat.illicit),
-                int(cat.illicit_violent),
-                int(cat.self_harm_intent),
-                int(cat.self_harm_instruction),
-                int(cat.self_harm),
-                int(cat.sexual_minors),
-                int(cat.violence),
-                int(cat.violence_graphic),
-                str(cat.banned_word) if cat.banned_word else None,
-            ),
-        )
+    # --- saving ---
 
     def save_conversation(self, channel_id: int, conversation: Conversation) -> None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot save conversation.")
-            )
-            return
+        """Replace the stored conversation for a channel with the given one."""
+        latest_by_author: dict[int, Message] = {}
         try:
-            self.cursor.execute("SELECT id FROM conversations WHERE id = ?", (channel_id,))
-            row = self.cursor.fetchone()
-            conversation_id = row[0] if row else channel_id
-            if not row:
-                self.cursor.execute(
-                    "INSERT INTO conversations (id) VALUES (?)", (conversation_id,)
-                )
+            with self.connection:  # one transaction: commit on success, roll back on error
+                self.execute("INSERT OR IGNORE INTO conversations (id) VALUES (?)", (channel_id,))
+                # attachments and moderations go with their messages (ON DELETE CASCADE)
+                self.execute("DELETE FROM messages WHERE conversation_id = ?", (channel_id,))
 
-            self.cursor.execute(
-                "SELECT id FROM messages WHERE conversation_id = ?", (conversation_id,)
-            )
-            old_message_ids = [message_row[0] for message_row in self.cursor.fetchall()]
-            for old_message_id in old_message_ids:
-                self.cursor.execute("DELETE FROM attachments WHERE message_id = ?", (old_message_id,))
-                self.cursor.execute("DELETE FROM moderations WHERE message_id = ?", (old_message_id,))
-            self.cursor.execute(
-                "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
-            )
+                uuid_to_id: dict[str, int] = {}
+                for message in conversation.messages:
+                    author_id = self._author_id(message)
+                    if author_id is not None:
+                        latest_by_author[author_id] = message  # messages are sorted, so the last one wins
 
-            uuid_to_id: dict[str, int] = {}
-            pending_replies: list[tuple[int, str]] = []
-
-            for message in conversation.messages:
-                author_id = self._extract_author_id(message)
-                if author_id is not None:
-                    self.users_manager.upsert_user(
-                        user_id=author_id,
-                        user_name=message.author.name,
-                        nick=message.author.nick,
-                        # Keep last_message_uuid as a profile-notes freshness marker.
-                        last_message_uuid=None,
-                        last_seen_at=int(message.timestamp),
-                    )
-
-                self.cursor.execute(
-                    """
-                    INSERT INTO messages (conversation_id, author_id, author, nick, reply_to, content, timestamp, uuid)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        conversation_id,
-                        author_id,
-                        message.author.name,
-                        message.author.nick,
-                        None,
-                        message.content,
-                        int(message.timestamp),
-                        message.uuid,
-                    ),
-                )
-                message_id = self.cursor.lastrowid
-                uuid_to_id[message.uuid] = message_id
-
-                if message.reference and message.reference.uuid:
-                    pending_replies.append((message_id, message.reference.uuid))
-
-                for attachment in message.attachments:
-                    self.cursor.execute(
+                    message_id = self.execute(
                         """
-                        INSERT INTO attachments (message_id, type, filename, url, data)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO messages (conversation_id, author_id, author, nick, content, timestamp, uuid)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (
-                            message_id,
-                            type(attachment).__name__,
-                            attachment.filename,
-                            getattr(attachment, "url", None),
-                            getattr(attachment, "data", None),
-                        ),
+                        (channel_id, author_id, message.author.name, message.author.nick,
+                         message.content, int(message.timestamp), message.uuid),
+                    ).lastrowid
+                    uuid_to_id[message.uuid] = message_id
+
+                    for attachment in message.attachments:
+                        self.execute(
+                            "INSERT INTO attachments (message_id, type, filename, url, data) VALUES (?, ?, ?, ?, ?)",
+                            (message_id, type(attachment).__name__, attachment.filename, attachment.url,
+                             attachment.data),
+                        )
+
+                    moderation = message.moderation
+                    self.execute(
+                        f"""
+                        INSERT INTO moderations (message_id, {', '.join(MODERATION_COLUMNS)})
+                        VALUES ({', '.join('?' * (len(MODERATION_COLUMNS) + 1))})
+                        """,
+                        (message_id, int(moderation.flagged), int(moderation.moderated),
+                         *(int(name in moderation.categories) for name, _, _ in MODERATION_CATEGORIES),
+                         moderation.banned_word),
                     )
 
-                if message.moderation:
-                    self._save_message_moderation(message_id, message.moderation)
-
-            for message_id, reference_uuid in pending_replies:
-                reply_to_id = uuid_to_id.get(reference_uuid)
-                if reply_to_id is None:
-                    reply_to_id = self.get_id_from_uuid(reference_uuid)
-                if reply_to_id is not None:
-                    self.cursor.execute(
-                        "UPDATE messages SET reply_to = ? WHERE id = ?",
-                        (reply_to_id, message_id),
-                    )
-
-            self.connection.commit()
-            constants.MAIN_LOG.log(Info(f"Conversation saved for channel {channel_id}"))
+                # link replies now that every message has a row id
+                for message in conversation.messages:
+                    reply_to = message.reference and uuid_to_id.get(message.reference.uuid)
+                    if reply_to:
+                        self.execute("UPDATE messages SET reply_to = ? WHERE id = ?",
+                                     (reply_to, uuid_to_id[message.uuid]))
         except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error saving conversation: {e}"))
-            raise e
+            MAIN_LOG.log(Error(f"Error saving conversation: {e}"))
+            raise
 
-    def load_conversation(self, channel_id: int) -> Conversation:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot load conversation.")
-            )
-            return Conversation()
-        try:
-            self.cursor.execute("SELECT id FROM conversations WHERE id = ?", (channel_id,))
-            row = self.cursor.fetchone()
-            if not row:
-                constants.MAIN_LOG.log(
-                    Info(f"No conversation found for channel {channel_id}")
-                )
-                return Conversation()
+        for author_id, message in latest_by_author.items():
+            self.users_manager.upsert_user(author_id, message.author.name, message.author.nick,
+                                           last_seen_at=int(message.timestamp))
+        MAIN_LOG.log(Info(f"Conversation saved for channel {channel_id}"))
 
-            self.cursor.execute(
-                """
-                SELECT id
-                FROM messages
-                WHERE conversation_id = ?
-                ORDER BY timestamp ASC
-                """,
-                (row[0],),
-            )
-            message_rows = self.cursor.fetchall()
-            conversation = Conversation()
-            for (message_id,) in message_rows:
-                message = self.resolve_replies(message_id)
-                if message:
-                    conversation.add_message(message)
-            constants.MAIN_LOG.log(Info(f"Conversation loaded for channel {channel_id}"))
-            return conversation
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error loading conversation: {e}"))
-            raise e
-
-    def load_conversations(self) -> dict[int, Conversation]:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot load conversations.")
-            )
-            return {}
-        conversations_dict: dict[int, Conversation] = {}
-        try:
-            self.cursor.execute("SELECT id FROM conversations")
-            conversation_rows = self.cursor.fetchall()
-            for (conversation_id,) in conversation_rows:
-                self.cursor.execute(
-                    """
-                    SELECT id
-                    FROM messages
-                    WHERE conversation_id = ?
-                    ORDER BY timestamp
-                    """,
-                    (conversation_id,),
-                )
-                message_rows = self.cursor.fetchall()
-                conversation = Conversation()
-                for (message_id,) in message_rows:
-                    message = self.resolve_replies(message_id)
-                    if message:
-                        conversation.add_message(message)
-                conversations_dict[conversation_id] = conversation
-            constants.MAIN_LOG.log(Info("All messages loaded from database."))
-            return conversations_dict
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error loading conversations: {e}"))
-            raise e
+    @staticmethod
+    def _author_id(message: Message) -> int | None:
+        """The author's Discord ID, or None for the bot / authors without a real ID."""
+        if isinstance(message, AntonMessage) or not str(message.author.id).isdigit():
+            return None
+        return int(message.author.id)
 
     def delete_conversation(self, channel_id: int) -> None:
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot delete conversation.")
-            )
-            return
-        try:
-            self.cursor.execute("SELECT id FROM conversations WHERE id = ?", (channel_id,))
-            row = self.cursor.fetchone()
-            if not row:
-                constants.MAIN_LOG.log(
-                    Info(f"No conversation found for channel {channel_id} to delete.")
-                )
-                return
+        with self.connection:
+            self.execute("DELETE FROM conversations WHERE id = ?", (channel_id,))  # cascades to everything else
+        MAIN_LOG.log(Info(f"Conversation deleted for channel {channel_id}"))
 
-            conversation_id = row[0]
-            self.cursor.execute(
-                "SELECT id FROM messages WHERE conversation_id = ?", (conversation_id,)
-            )
-            message_ids = [message_row[0] for message_row in self.cursor.fetchall()]
-            for message_id in message_ids:
-                self.cursor.execute("DELETE FROM attachments WHERE message_id = ?", (message_id,))
-                self.cursor.execute("DELETE FROM moderations WHERE message_id = ?", (message_id,))
-            self.cursor.execute(
-                "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
-            )
-            self.cursor.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
-            self.connection.commit()
-            constants.MAIN_LOG.log(Info(f"Conversation deleted for channel {channel_id}"))
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error deleting conversation: {e}"))
-            raise e
+    # --- per-user history ---
 
-    def get_all_message_history_for_user(
-            self, user_id: int
-    ) -> list[UserMessageHistoryEntry]:
+    def get_all_message_history_for_user(self, user_id: int) -> list[UserMessageHistoryEntry]:
         """Return all persisted conversation messages authored by one user ID."""
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot load user message history.")
-            )
-            return []
-        try:
-            self.cursor.execute(
-                """
-                SELECT id, conversation_id, uuid, content, timestamp, author, nick
-                FROM messages
-                WHERE author_id = ?
-                ORDER BY timestamp ASC
-                """,
-                (user_id,),
-            )
-            rows = self.cursor.fetchall()
-            return [
-                UserMessageHistoryEntry(
-                    message_id=row[0],
-                    conversation_id=row[1],
-                    uuid=row[2],
-                    content=row[3],
-                    timestamp=row[4],
-                    author_name=row[5],
-                    author_nick=row[6],
-                )
-                for row in rows
-            ]
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(Error(f"Error loading user message history: {e}"))
-            raise e
+        rows = self.execute(
+            """
+            SELECT id, conversation_id, uuid, content, timestamp, author, nick
+            FROM messages
+            WHERE author_id = ?
+            ORDER BY timestamp
+            """,
+            (user_id,),
+        )
+        return [UserMessageHistoryEntry(*row) for row in rows]
 
-    def get_all_moderation_history_for_user(
-            self, user_id: int
-    ) -> list[UserModerationHistoryEntry]:
+    def get_all_moderation_history_for_user(self, user_id: int) -> list[UserModerationHistoryEntry]:
         """Return moderation records for every persisted message authored by one user ID."""
-        if not self.connected:
-            constants.MAIN_LOG.log(
-                Error("Database not connected. Cannot load user moderation history.")
-            )
-            return []
-        try:
-            self.cursor.execute(
-                """
-                SELECT m.id,
-                       m.conversation_id,
-                       m.uuid,
-                       m.timestamp,
-                       md.flagged,
-                       md.moderated,
-                       md.harassment,
-                       md.harassment_threatening,
-                       md.sexual,
-                       md.hate,
-                       md.hate_threatening,
-                       md.illicit,
-                       md.illicit_violent,
-                       md.self_harm_intent,
-                       md.self_harm_instruction,
-                       md.self_harm,
-                       md.sexual_minors,
-                       md.violence,
-                       md.violence_graphic,
-                       md.banned_word
-                FROM messages m
-                         INNER JOIN moderations md ON md.message_id = m.id
-                WHERE m.author_id = ?
-                ORDER BY m.timestamp ASC
-                """,
-                (user_id,),
-            )
-            rows = self.cursor.fetchall()
-            history: list[UserModerationHistoryEntry] = []
-            for row in rows:
-                moderation = self._moderation_from_row(row[4:])
-                history.append(
-                    UserModerationHistoryEntry(
-                        message_id=row[0],
-                        conversation_id=row[1],
-                        uuid=row[2],
-                        timestamp=row[3],
-                        moderation=moderation,
-                    )
-                )
-            return history
-        except sqlite3.Error as e:
-            constants.MAIN_LOG.log(
-                Error(f"Error loading user moderation history: {e}")
-            )
-            raise e
+        rows = self.execute(
+            f"""
+            SELECT m.id, m.conversation_id, m.uuid, m.timestamp, {', '.join('md.' + c for c in MODERATION_COLUMNS)}
+            FROM messages m
+                     INNER JOIN moderations md ON md.message_id = m.id
+            WHERE m.author_id = ?
+            ORDER BY m.timestamp
+            """,
+            (user_id,),
+        )
+        return [UserModerationHistoryEntry(*row[:4], moderation=_moderation_from_row(row[4:])) for row in rows]
 
     def get_user_history(self, user_id: int) -> UserHistoryBundle:
         """Return profile + full message/moderation history for one user ID."""
@@ -889,7 +330,5 @@ class ConversationDatabaseManager(DatabaseManager):
         )
 
 
-# Backward-compatible aliases while main code migrates to UsersDatabaseManager.
-UserDataManager = UsersDatabaseManager
-UserProfileManager = UsersDatabaseManager
-DiscordDataCacher = UsersDatabaseManager
+users_db = UsersDatabaseManager(config.USERS_DATABASE_FILE)
+conversations_db = ConversationDatabaseManager(config.DATABASE_FILE, users_manager=users_db)
