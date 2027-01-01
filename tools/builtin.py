@@ -1,10 +1,13 @@
 """DOA's built-in tools. Use these as examples; see tools/__init__.py for how @tool works."""
 
+import base64
 import random
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
+import discord
 from exa_py import Exa
 
 import config
@@ -162,6 +165,197 @@ def _split_emojis(text: str) -> list[str]:
             cluster = chr(0x1F1E6 + ord(cluster.lower()) - ord("a"))  # regional indicator letter
         out.append(cluster)
     return out
+
+
+# --- fun stuff -----------------------------------------------------------------
+
+_EIGHT_BALL_ANSWERS = {
+    "yes": ["It is certain.", "It is decidedly so.", "Without a doubt.", "Yes definitely.", "You may rely on it.",
+            "As I see it, yes.", "Most likely.", "Outlook good.", "Yes.", "Signs point to yes."],
+    "unclear": ["Reply hazy, try again.", "Ask again later.", "Better not tell you now.", "Cannot predict now.",
+                "Concentrate and ask again."],
+    "no": ["Don't count on it.", "My reply is no.", "My sources say no.", "Outlook not so good.", "Very doubtful."],
+}
+
+
+@tool
+def magic_8_ball() -> dict:
+    """Shake a real magic 8 ball. Use it when someone asks for the 8 ball or wants fate to settle a silly yes/no question."""
+    # pick from all 20 answers, so the odds match the real toy (10 yes, 5 unclear, 5 no)
+    leaning, answer = random.choice([(leaning, answer) for leaning, answers in _EIGHT_BALL_ANSWERS.items()
+                                     for answer in answers])
+    return {"answer": answer, "leaning": leaning}
+
+
+@tool
+def pick_random(options: list[str], count: int = 1) -> list[str]:
+    """Fairly pick from a list of options, in random order. Use this instead of choosing yourself when
+    someone wants a random choice. Set count to the number of options to shuffle the whole list.
+
+    Args:
+        options: The things to pick from.
+        count: How many to pick, without repeats.
+    """
+    if not 1 <= count <= len(options):
+        raise ValueError(f"count must be between 1 and the number of options ({len(options)})")
+    return random.sample(options, count)
+
+
+_TAROT_MAJOR = ["The Fool", "The Magician", "The High Priestess", "The Empress", "The Emperor", "The Hierophant",
+                "The Lovers", "The Chariot", "Strength", "The Hermit", "Wheel of Fortune", "Justice",
+                "The Hanged Man", "Death", "Temperance", "The Devil", "The Tower", "The Star", "The Moon",
+                "The Sun", "Judgement", "The World"]
+_TAROT_RANKS = ["Ace", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Page", "Knight",
+                "Queen", "King"]
+_TAROT_DECK = _TAROT_MAJOR + [f"{rank} of {suit}" for suit in ("Wands", "Cups", "Swords", "Pentacles")
+                              for rank in _TAROT_RANKS]
+
+
+@tool
+def draw_tarot_cards(count: int = 3) -> list[dict]:
+    """Draw tarot cards from a shuffled 78-card deck, for a lighthearted reading that you interpret yourself.
+
+    Args:
+        count: How many cards to draw (1 to 10). 3 is the classic past/present/future spread.
+    """
+    if not 1 <= count <= 10:
+        raise ValueError("count must be 1-10")
+    return [{"card": card, "reversed": random.random() < 0.5} for card in random.sample(_TAROT_DECK, count)]
+
+
+_LOWERCASE = "abcdefghijklmnopqrstuvwxyz"
+_SMALL_CAPS = str.maketrans(_LOWERCASE, "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")
+_UPSIDE_DOWN = str.maketrans(_LOWERCASE + "?!.,'()[]<>_&", "ɐqɔpǝɟƃɥᴉɾʞlɯuodbɹsʇnʌʍxʎz" + "¿¡˙',)(][><‾⅋")
+_FULLWIDTH = str.maketrans({code: code + 0xFEE0 for code in range(0x21, 0x7F)} | {0x20: 0x3000})
+_ZALGO_MARKS = [chr(code) for code in range(0x0300, 0x0315)]
+
+
+@tool
+def stylize_text(text: str, style: Literal["mocking", "vaporwave", "upside_down", "small_caps", "clap", "zalgo"]) -> str:
+    """Restyle text letter by letter, more reliably than doing it by hand. Put the result in your reply unchanged.
+
+    Args:
+        text: The text to restyle (at most 500 characters).
+        style: mocking = sPoNgEbOb CaSe, vaporwave = wide letters, clap = an emoji between words, zalgo = cursed glitchy text.
+    """
+    if len(text) > 500:
+        raise ValueError("text must be at most 500 characters")
+    if style == "mocking":
+        upper, out = False, []
+        for char in text:
+            out.append(char.upper() if upper else char.lower())
+            if char.isalpha():
+                upper = not upper
+        return "".join(out)
+    if style == "vaporwave":
+        return text.translate(_FULLWIDTH)
+    if style == "upside_down":
+        return text.lower().translate(_UPSIDE_DOWN)[::-1]
+    if style == "small_caps":
+        return text.lower().translate(_SMALL_CAPS)
+    if style == "clap":
+        return " 👏 ".join(text.split())
+    if style == "zalgo":
+        return "".join(char + "".join(random.choices(_ZALGO_MARKS, k=2)) if char.isalnum() else char for char in text)
+    raise ValueError(f"unknown style '{style}'")
+
+
+_MORSE = dict(zip(
+    "abcdefghijklmnopqrstuvwxyz0123456789.,?!/@-",
+    (".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --.. "
+     "----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----. .-.-.- --..-- ..--.. -.-.-- -..-. .--.-. -....-").split()))
+_FROM_MORSE = {code: char for char, code in _MORSE.items()}
+
+
+def _shift_letters(text: str, shift: int) -> str:
+    return "".join(
+        chr((ord(char) - base + shift) % 26 + base)
+        if char.isascii() and char.isalpha() and (base := ord("a" if char.islower() else "A")) else char
+        for char in text)
+
+
+@tool
+def secret_code(text: str, code: Literal["morse", "binary", "base64", "caesar"],
+                direction: Literal["encode", "decode"], shift: int = 13) -> str:
+    """Encode or decode a secret message exactly. Use this instead of working codes out by hand.
+
+    Args:
+        text: The message. Morse uses . and -, with spaces between letters and / between words.
+        code: Which code to use.
+        direction: Whether to encode or decode the text.
+        shift: Caesar cipher only: how many letters to shift by. 13 is ROT13.
+    """
+    encoding = direction == "encode"
+    if code == "caesar":
+        return _shift_letters(text, shift if encoding else -shift)
+    if code == "base64":
+        if encoding:
+            return base64.b64encode(text.encode()).decode()
+        return base64.b64decode("".join(text.split()), validate=True).decode()
+    if code == "binary":
+        if encoding:
+            return " ".join(f"{byte:08b}" for byte in text.encode())
+        bits = "".join(text.split())
+        if not bits or len(bits) % 8 or set(bits) - {"0", "1"}:
+            raise ValueError("binary must be 0s and 1s in groups of 8")
+        return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)).decode()
+    if code == "morse":  # characters without a code become "?" when decoding and are kept as they are when encoding
+        if encoding:
+            return " / ".join(" ".join(_MORSE.get(char, char) for char in word) for word in text.lower().split())
+        return " ".join("".join(_FROM_MORSE.get(letter, "?") for letter in word.split()) for word in text.split("/"))
+    raise ValueError(f"unknown code '{code}'")
+
+
+@tool
+async def create_poll(question: str, answers: list[str], ctx: ToolContext, hours: int = 24,
+                      multiple_choice: bool = False) -> str:
+    """Post a real Discord poll in this channel. Only use it when someone asks for a poll or vote.
+
+    Args:
+        question: The poll question (at most 300 characters).
+        answers: 2 to 10 answers to vote on (at most 55 characters each).
+        hours: How long the poll stays open, 1 to 768 hours.
+        multiple_choice: Whether people can vote for more than one answer.
+    """
+    if not 1 <= len(question) <= 300:
+        raise ValueError("question must be 1-300 characters")
+    if not 2 <= len(answers) <= 10 or not all(1 <= len(answer) <= 55 for answer in answers):
+        raise ValueError("there must be 2-10 answers of 1-55 characters each")
+    if not 1 <= hours <= 768:
+        raise ValueError("hours must be 1-768")
+    poll = discord.Poll(question=question, duration=timedelta(hours=hours), multiple=multiple_choice)
+    for answer in answers:
+        poll.add_answer(text=answer)
+    await ctx.channel.send(poll=poll)
+    return "The poll is posted in the channel. Don't repeat its question and answers in your reply."
+
+
+@tool
+async def list_server_emojis(ctx: ToolContext) -> list[str] | str:
+    """List this server's custom emojis. Each comes in the exact form to paste into a reply or give to react_to_message."""
+    if ctx.guild is None:
+        return "This conversation is a direct message, there are no server emojis."
+    return [str(emoji) for emoji in ctx.guild.emojis if emoji.is_usable()] or "This server has no custom emojis you can use."
+
+
+@tool
+async def pick_random_member(ctx: ToolContext, count: int = 1) -> list[dict] | str:
+    """Pick random people (never bots) who can see this channel, e.g. for "who's most likely to..." or choosing
+    a winner. Refer to them by nickname; only ping them if someone asked you to.
+
+    Args:
+        count: How many different people to pick (1 to 10).
+    """
+    if ctx.guild is None:
+        return "This conversation is a direct message, there is nobody else to pick."
+    if not 1 <= count <= 10:
+        raise ValueError("count must be 1-10")
+    # a thread's own member list is only the people who joined it, so use its parent channel
+    channel = getattr(ctx.channel, "parent", None) or ctx.channel
+    people = [member for member in ctx.guild.members if not member.bot and member.id not in config.BANNED_USERS
+              and channel.permissions_for(member).view_channel]
+    return [{"username": member.name, "nickname": member.display_name}
+            for member in random.sample(people, min(count, len(people)))] or "Found nobody to pick."
 
 
 # --- web search (Exa) ----------------------------------------------------------

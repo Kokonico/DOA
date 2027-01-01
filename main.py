@@ -16,7 +16,7 @@ from commands import register_commands
 from constants import BOT_NAME, MAIN_LOG, Debug, Info, Warn, Error
 from databases import conversations_db
 from discord_utils import convert_message, mentions_to_ids, split_message
-from llm import create_model
+from llm import BalanceTooLowError, create_model
 from tools import ToolContext
 
 intents = discord.Intents.default()
@@ -149,6 +149,10 @@ async def on_message(message: discord.Message):
 
             # the agent loop: the model may call tools (several rounds) before it answers
             response = await agent.respond(model, conversation, ToolContext(message=message, client=client))
+        except BalanceTooLowError as e:
+            MAIN_LOG.log(Warn("Balance too low to generate a response."))
+            await message.channel.send(str(e), reference=None if is_dm else message)
+            return
         except Exception as e:
             MAIN_LOG.log(Error("Error generating response"), e)
             await message.channel.send(

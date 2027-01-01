@@ -12,6 +12,12 @@ REMOTE_SOURCE_URL = "https://ai.hackclub.com/proxy"
 REMOTE_SOURCE_UPTIME_URL = "https://ai.hackclub.com/up"
 REMOTE_TIMEOUT_SECONDS = 600  # 10 minutes, some AI models take a while to respond
 
+# when the remaining balance can't cover a full-length reply (HTTP 402), retry with a max token limit,
+# halving it from START until the request is accepted; below MIN, give up and say the balance is too low
+LOW_BALANCE_START_TOKENS = 16384
+LOW_BALANCE_MIN_TOKENS = 256
+LOW_BALANCE_MESSAGE = "my balance is too low to reply right now, sorry! try again later."
+
 OLLAMA_MODEL_NAME = "deepseek-r1:8b"
 OLLAMA_URL = "http://localhost:11434"
 

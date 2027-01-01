@@ -41,6 +41,9 @@
 - `llm.ChatModel` is the only backend: a client for OpenAI-compatible `/v1/chat/completions`. `config.USE_REMOTE = True`
   points it at `config.REMOTE_SOURCE_URL`; `False` points it at a local Ollama server's OpenAI-compatible API
   (`config.OLLAMA_URL`, needs `ollama serve`). Its methods block; call them with `asyncio.to_thread`.
+- On HTTP 402 with a passing `health_check()`, `ChatModel.complete()` retries with `max_tokens`, halving it from
+  `config.LOW_BALANCE_START_TOKENS` down to `LOW_BALANCE_MIN_TOKENS`, then raises `BalanceTooLowError`, which
+  `main.on_message()` reports as `config.LOW_BALANCE_MESSAGE`.
 - Moderation (`moderation.py`) always goes to `${REMOTE_SOURCE_URL}/v1/moderations`, after a local wordlist check.
 - Attachment handling is intentionally asymmetric: only the newest user message's attachments are downloaded and
   serialized to the API (`llm.build_messages()`, gated by `config.FEATURE_FLAGS`, remote backend only). Older/history
