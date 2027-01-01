@@ -7,7 +7,7 @@ Secrets (bot token, API key) stay in `.env`; the persona lives in `prompt.py`.
 
 USE_REMOTE = True  # False = talk to a local Ollama server instead
 
-REMOTE_MODEL_NAME = "google/gemini-3.8-flash"
+REMOTE_MODEL_NAME = "google/gemini-helium"
 REMOTE_SOURCE_URL = "https://ai.hackclub.com/proxy"
 REMOTE_SOURCE_UPTIME_URL = "https://ai.hackclub.com/up"
 REMOTE_TIMEOUT_SECONDS = 600  # 10 minutes, some AI models take a while to respond
