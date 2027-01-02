@@ -815,7 +815,6 @@ class RecallDatabaseManager(DatabaseManager):
         CREATE INDEX IF NOT EXISTS idx_messages_dm_user ON messages (dm_user_id);
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
             USING fts5(content, content='messages', content_rowid='message_id', tokenize='porter unicode61');
-        INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1);
         CREATE TRIGGER IF NOT EXISTS messages_added AFTER INSERT ON messages BEGIN
             INSERT INTO messages_fts(rowid, content) VALUES (new.message_id, new.content);
         END;
@@ -840,6 +839,12 @@ class RecallDatabaseManager(DatabaseManager):
 
     _COLUMNS = ("message_id, channel_id, parent_id, guild_id, dm_user_id, author_id, author_name, messages.content, "
                 "created_at")
+
+    def __init__(self, db_path: str) -> None:
+        super().__init__(db_path)
+        if sqlite3.sqlite_version_info >= (3, 42):  # older ones (Raspberry Pi OS 12) don't know this setting
+            with self.connection:  # really remove deleted words from the search index, instead of just hiding them
+                self.execute("INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1)")
 
     # --- which servers, and how far each channel has been read ---
 

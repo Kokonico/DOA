@@ -85,6 +85,7 @@ def register_commands(tree: app_commands.CommandTree, client: discord.Client, mo
     )
     async def remember_me(interaction: discord.Interaction):
         memory_db.set_opted_out(interaction.user.id, False)
+        memory_db.mark_forgotten(interaction.user.id)  # what they wrote while opted out stays out
         await interaction.response.send_message("Okay, I'll remember you from now on :)", ephemeral=True)
 
     @tree.command(
