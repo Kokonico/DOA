@@ -1,0 +1,10 @@
+# The container DOA's run_python tool works in. Built automatically on first use, see sandbox.py.
+FROM docker.io/library/python:3.13-slim
+
+RUN pip install --no-cache-dir --only-binary :all: numpy pandas matplotlib pillow sympy \
+    && useradd --uid 1000 --no-create-home sandbox \
+    && mkdir /packages && chown sandbox /packages
+
+COPY runner.py /runner.py
+USER sandbox
+WORKDIR /tmp

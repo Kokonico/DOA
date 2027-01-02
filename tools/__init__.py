@@ -29,7 +29,8 @@ Two extras:
 
 - Add a parameter annotated `ToolContext` (any name) to learn where the tool was called from:
   `ctx.message` is the Discord message being answered, `ctx.client` is the bot. The model never
-  sees this parameter.
+  sees this parameter. Such a tool is only offered in conversations; if it also works when DOA is
+  awake on her own (no message, channel or server), use `@tool(where="both")`.
 - `def` tools run in a worker thread, so slow/blocking code (HTTP requests, etc.) is fine.
   `async def` tools run on the bot's event loop: use those for anything that touches Discord
   (`await ctx.message.add_reaction(...)`) or the databases.
@@ -42,7 +43,7 @@ import json
 import pkgutil
 import re
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Literal, Union, get_args, get_origin, get_type_hints
 
 import discord
@@ -55,20 +56,56 @@ from constants import MAIN_LOG, Debug, Info, Error
 class ToolContext:
     """Where a tool call came from. Ask for it by adding a `ctx: ToolContext` parameter."""
 
-    message: discord.Message  # the message DOA is currently answering
+    message: discord.Message | None  # the message DOA is currently answering (None when she's alone, see mind.py)
     client: discord.Client
+    requester: discord.User | discord.Member | None = None  # who to act for, if not the message's author
+    scheduled: bool = False  # True when running a scheduled task instead of answering someone
+    tier: str | None = None  # the model tier answering right now, agent.run() sets it
+    visit: Callable | None = None  # how she gets to one of her places from a wake-up
+    files: list[tuple[str, bytes]] = field(default_factory=list)  # (name, data) to attach to the reply
+
+    @property
+    def alone(self) -> bool:
+        """True when this is a wake-up of her own: no message, channel or server."""
+        return self.message is None
 
     @property
     def channel(self):
-        return self.message.channel
+        return self.message.channel if self.message else None
 
     @property
     def guild(self) -> discord.Guild | None:
-        return self.message.guild  # None in DMs
+        return self.message.guild if self.message else None  # None in DMs
 
     @property
     def author(self) -> discord.User | discord.Member:
-        return self.message.author
+        """The person DOA is acting for."""
+        return self.requester or (self.message.author if self.message else self.client.user)
+
+    @property
+    def author_is_moderator(self) -> bool:
+        if self.author.id == self.client.user.id:
+            return False  # her own permissions must not be up for grabs by whoever talks her into something
+        return self.guild is not None and self.channel.permissions_for(self.author).manage_messages
+
+    @property
+    def scope_id(self) -> int:
+        """Where memories belong: the server, or the channel itself in DMs (0 when she's alone)."""
+        if self.alone:
+            return 0
+        return self.guild.id if self.guild else self.channel.id
+
+    def find_user(self, username: str) -> tuple[int, str]:
+        """(id, username) of someone in this server or DM. Raises ValueError if there is no such person."""
+        wanted = username.strip().strip("<@!>").lower()
+        people = self.guild.members if self.guild else [self.author, self.client.user]
+        for person in people:
+            if wanted in (person.name.lower(), str(person.id)):
+                return person.id, person.name
+        by_nickname = [person for person in people if person.display_name.lower() == wanted]
+        if len(by_nickname) == 1:
+            return by_nickname[0].id, by_nickname[0].name
+        raise ValueError(f"there is nobody called '{username}' here, use their username")
 
 
 @dataclass
@@ -78,6 +115,10 @@ class Tool:
     parameters: dict  # JSON schema of the arguments
     func: Callable
     context_param: str | None  # name of the ToolContext parameter, if the function has one
+    where: str  # "chat", "alone" (when DOA woke up by herself) or "both"
+
+    def available(self, ctx: ToolContext) -> bool:
+        return self.where == "both" or (self.where == "alone") == ctx.alone
 
     def schema(self) -> dict:
         """The tool as the chat completions API wants it."""
@@ -88,8 +129,12 @@ class Tool:
 TOOLS: dict[str, Tool] = {}
 
 
-def tool(func: Callable | None = None, *, name: str | None = None, description: str | None = None):
-    """Register a function as a tool the AI can call. Use as `@tool` or `@tool(name=..., description=...)`."""
+def tool(func: Callable | None = None, *, name: str | None = None, description: str | None = None,
+         where: Literal["chat", "alone", "both"] | None = None):
+    """Register a function as a tool the AI can call. Use as `@tool` or `@tool(name=..., description=...)`.
+
+    where: whether it's for conversations ("chat"), for when DOA wakes up by herself ("alone"), or "both".
+    Left out, tools that take a ToolContext are for conversations, and the rest work anywhere."""
 
     def register(f: Callable) -> Callable:
         doc_description, param_docs = _parse_docstring(f.__doc__ or "")
@@ -118,6 +163,7 @@ def tool(func: Callable | None = None, *, name: str | None = None, description: 
             parameters={"type": "object", "properties": properties, "required": required},
             func=f,
             context_param=context_param,
+            where=where or ("chat" if context_param else "both"),
         )
         if registered.name in TOOLS:
             MAIN_LOG.log(Error(f"Tool name '{registered.name}' is defined twice, the newer one replaces the older."))
@@ -127,16 +173,17 @@ def tool(func: Callable | None = None, *, name: str | None = None, description: 
     return register(func) if func is not None else register
 
 
-def schemas() -> list[dict]:
-    """All registered tools, in the format the chat completions API expects."""
-    return [t.schema() for t in TOOLS.values()]
+def schemas(ctx: ToolContext) -> list[dict]:
+    """The tools that are available in this situation, in the format the chat completions API expects."""
+    return [t.schema() for t in TOOLS.values() if t.available(ctx)]
 
 
 async def run(name: str, arguments: str | dict | None, ctx: ToolContext) -> str:
     """Run one tool call from the model. Never raises: failures come back as text the model can read."""
     registered = TOOLS.get(name)
-    if registered is None:
-        return f"Error: there is no tool named '{name}'. Available tools: {', '.join(TOOLS) or 'none'}."
+    if registered is None or not registered.available(ctx):
+        available = [t.name for t in TOOLS.values() if t.available(ctx)]
+        return f"Error: there is no tool named '{name}'. Available tools: {', '.join(available) or 'none'}."
     try:
         kwargs = json.loads(arguments or "{}") if isinstance(arguments, str) else dict(arguments or {})
         if not isinstance(kwargs, dict):

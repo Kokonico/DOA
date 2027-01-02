@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import discord
 from exa_py import Exa
 
+import budget
 import config
 from constants import EXA_API_KEY
 from databases import conversations_db, users_db
@@ -375,6 +376,13 @@ def _exa() -> Exa:
     return _exa_client
 
 
+def _paid(response):
+    """Note down what an Exa request cost, and pass its response on."""
+    cost = getattr(response, "cost_dollars", None)
+    budget.ledger.record("web search", getattr(cost, "total", None))
+    return response
+
+
 def _clamp_results(num_results: int) -> int:
     return max(1, min(num_results, config.EXA_MAX_RESULTS))
 
@@ -402,7 +410,7 @@ def web_search(query: str, num_results: int = config.EXA_DEFAULT_RESULTS) -> lis
         query: What to search for, phrased naturally.
         num_results: How many results to return.
     """
-    response = _exa().search(query, num_results=_clamp_results(num_results), contents={"highlights": True})
+    response = _paid(_exa().search(query, num_results=_clamp_results(num_results), contents={"highlights": True}))
     return [_page(result) for result in response.results] or "No results found."
 
 
@@ -414,8 +422,8 @@ def find_similar_pages(url: str, num_results: int = config.EXA_DEFAULT_RESULTS) 
         url: The full URL of the page to find similar pages for.
         num_results: How many results to return.
     """
-    response = _exa().find_similar(url, num_results=_clamp_results(num_results), contents={"highlights": True},
-                                   exclude_source_domain=True)
+    response = _paid(_exa().find_similar(url, num_results=_clamp_results(num_results),
+                                         contents={"highlights": True}, exclude_source_domain=True))
     return [_page(result) for result in response.results] or "No similar pages found."
 
 
@@ -426,7 +434,7 @@ def read_webpages(urls: list[str]) -> list[dict] | str:
     Args:
         urls: Full URLs of the pages to read (at most 5).
     """
-    response = _exa().get_contents(urls[:5], text={"max_characters": config.EXA_PAGE_MAX_CHARS})
+    response = _paid(_exa().get_contents(urls[:5], text={"max_characters": config.EXA_PAGE_MAX_CHARS}))
     return [_page(result, config.EXA_PAGE_MAX_CHARS) for result in response.results] or "Could not read those pages."
 
 
@@ -438,5 +446,5 @@ def web_answer(question: str) -> dict:
     Args:
         question: The question to answer.
     """
-    response = _exa().answer(question)
+    response = _paid(_exa().answer(question))
     return {"answer": response.answer, "sources": [_page(citation) for citation in response.citations]}

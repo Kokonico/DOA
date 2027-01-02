@@ -166,6 +166,79 @@ class Conversation:
         self.messages = [msg for msg in self.messages if not msg.context]
 
 
+# --- long-term memory (memory.db) --------------------------------------------
+
+@dataclass
+class Fact:
+    """Something DOA noted down. scope_id is the server it belongs to, or the channel for DMs."""
+    id: int
+    scope_id: int
+    subject_id: int | None  # the user it is about, None = the server/chat itself
+    subject_name: str | None
+    content: str
+    added_by: int
+    added_by_name: str
+    created_at: int
+
+    def describe(self) -> dict:
+        """The fact as the model sees it."""
+        return {
+            "id": self.id,
+            "about": self.subject_name or "this server/chat",
+            "fact": self.content,
+            "told_by": self.added_by_name,
+            "noted": datetime.fromtimestamp(self.created_at).strftime("%Y-%m-%d"),
+        }
+
+
+@dataclass
+class ScheduledTask:
+    """Something to do later, in one channel, on behalf of one user."""
+    id: int
+    channel_id: int
+    user_id: int
+    action: str  # "remind" (ping them with the text), "do" (the model carries out the text); DOA's own: "wake", "dream"
+    text: str
+    due_at: float  # unix timestamp
+    repeat: str  # "never", "hourly", "daily", "weekly"
+    timezone: str | None  # IANA name, None = the bot's local time
+    attempts: int = 0
+
+
+@dataclass
+class DiaryEntry:
+    """Something DOA wrote in her diary. scope_id 0 means she wrote it on her own time, not about one place."""
+    id: int
+    scope_id: int
+    content: str
+    created_at: int
+    people: list[int]  # IDs of the users it mentions, so that /forget_me can find it
+
+
+@dataclass
+class Place:
+    """A channel or DM where someone allowed DOA to talk unprompted."""
+    id: int
+    channel_id: int
+    guild_id: int | None
+    approved_by: int
+    last_visit_at: float | None
+
+
+@dataclass
+class IndexedMessage:
+    """A message in the total recall index (recall.db)."""
+    message_id: int
+    channel_id: int
+    parent_id: int | None  # for public threads: the channel they are in, which decides who can see them
+    guild_id: int | None  # None for DMs
+    dm_user_id: int | None  # for DMs: who DOA is talking to there
+    author_id: int
+    author_name: str
+    content: str
+    created_at: int
+
+
 # --- user profiles & history (users.db) --------------------------------------
 
 @dataclass
